@@ -28,14 +28,17 @@ wss.on("connection", async (browserSocket) => {
 
   // Connect to AssemblyAI realtime API
   const assembly = new WebSocket(
-    `wss://api.assemblyai.com/v2/realtime/ws?sample_rate=16000`,
+    `wss://streaming.assemblyai.com/v3/ws?sample_rate=16000`,
     {
       headers: { Authorization: process.env.ASSEMBLYAI_API_KEY },
     }
   );
 
   assembly.on("open", () => console.log("Connected to AssemblyAI"));
-  assembly.on("close", () => console.log("AssemblyAI connection closed"));
+  assembly.on("close", (code, reason) => {
+    const reasonStr = reason && reason.length ? reason.toString() : '';
+    console.log(`AssemblyAI connection closed`, { code, reason: reasonStr, timestamp: new Date().toISOString() });
+  });
   assembly.on("error", (err) => console.error("AssemblyAI error", err));
 
   // AssemblyAI → Browser (transcripts)
@@ -45,11 +48,20 @@ wss.on("connection", async (browserSocket) => {
 
   // Browser → AssemblyAI (audio)
   browserSocket.on("message", (audioChunk) => {
-    // Forward raw audio to AssemblyAI
-    assembly.send(audioChunk);
+    // Forward raw audio to AssemblyAI only if socket is open
+    if (assembly.readyState === WebSocket.OPEN) {
+      assembly.send(audioChunk);
+    } else {
+      console.warn("AssemblyAI socket not open, audio chunk not sent");
+    }
   });
 
   browserSocket.on("close", () => {
-    assembly.close();
+    // Close downstream connection to AssemblyAI
+    try {
+      assembly.close();
+    } catch (err) {
+      console.error('Error closing AssemblyAI socket after browser close', err);
+    }
   });
 });
