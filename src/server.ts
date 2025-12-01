@@ -1,70 +1,48 @@
 import dotenv from "dotenv";
 dotenv.config();
 
-import express from "express";
-import type { Application } from "express";
 import { WebSocketServer, WebSocket } from "ws";
-import { createServer, IncomingMessage, Server } from "http";
-import { Duplex } from "stream";
+import { IncomingMessage } from "http";
+import { type AssemblyAIMessage } from "./assembly_ai.ts";
 
-const app: Application = express();
-const PORT: number = 3001;
+const PORT = 3001;
 
-// Create HTTP server
-const server: Server = createServer(app);
+// WebSocketServer creates its own HTTP server when you specify a port
+const wss = new WebSocketServer({ port: PORT });
 
-// Your backend WS server
-const wss = new WebSocketServer({ noServer: true });
-
-server.listen(PORT, () => {
-  console.log(`Backend listening on http://localhost:${PORT}`);
+wss.on("listening", () => {
+  console.log(`WebSocket server listening on ws://localhost:${PORT}`);
 });
-
-server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-  wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
-    wss.emit("connection", ws, req);
-  });
-});
-
-interface AssemblyAIMessage {
-  message_type?: string;
-  text?: string;
-  error?: string;
-  audio_start?: number;
-  audio_end?: number;
-  confidence?: number;
-  words?: Array<{
-    text: string;
-    start: number;
-    end: number;
-    confidence: number;
-  }>;
-}
 
 // Handle browser connection
 wss.on("connection", (browserSocket: WebSocket, _req: IncomingMessage) => {
   console.log("Browser connected");
 
+  const assemblySocket = createAssemblySocket(browserSocket);
+
+  attachBrowserSocketHandlers(browserSocket, assemblySocket);
+});
+
+const createAssemblySocket = (browserSocket: WebSocket): WebSocket => {
   const apiKey = process.env.ASSEMBLYAI_API_KEY;
   if (!apiKey) {
-    console.error("ASSEMBLYAI_API_KEY not set");
     browserSocket.close(1008, "Server configuration error");
-    return;
+    throw new Error("ASSEMBLYAI_API_KEY not set");
   }
 
   // Connect to AssemblyAI realtime API
-  const assembly = new WebSocket(
+  const assemblySocket = new WebSocket(
     `wss://streaming.assemblyai.com/v3/ws?sample_rate=16000`,
     {
       headers: { Authorization: apiKey },
     }
   );
 
-  assembly.on("open", () => {
+  assemblySocket.on("open", () => {
     console.log("Connected to AssemblyAI");
   });
 
-  assembly.on("close", (code: number, reason: Buffer) => {
+  assemblySocket.on("close", (code: number, reason: Buffer) => {
     const reasonStr = reason.length ? reason.toString() : "";
     console.log("AssemblyAI connection closed", {
       code,
@@ -73,12 +51,12 @@ wss.on("connection", (browserSocket: WebSocket, _req: IncomingMessage) => {
     });
   });
 
-  assembly.on("error", (err: Error) => {
+  assemblySocket.on("error", (err: Error) => {
     console.error("AssemblyAI error", err);
   });
 
   // AssemblyAI → Browser (transcripts)
-  assembly.on("message", (data: Buffer) => {
+  assemblySocket.on("message", (data: Buffer) => {
     const message = data.toString();
     try {
       const parsed: AssemblyAIMessage = JSON.parse(message);
@@ -96,31 +74,38 @@ wss.on("connection", (browserSocket: WebSocket, _req: IncomingMessage) => {
     }
   });
 
+  return assemblySocket;
+}
+
+const attachBrowserSocketHandlers = (browserSocket: WebSocket, assemblySocket: WebSocket) : void => {
   // Browser → AssemblyAI (audio)
   browserSocket.on("message", (audioChunk: Buffer) => {
-    if (assembly.readyState === WebSocket.OPEN) {
-      assembly.send(audioChunk);
+    if (assemblySocket.readyState === WebSocket.OPEN) {
+      assemblySocket.send(audioChunk);
     } else {
-      console.warn("AssemblyAI socket not open, audio chunk not sent");
+      console.log("Failed to send audio chunk to Assembly AI, websocket not open");
     }
   });
 
   browserSocket.on("close", (code: number, reason: Buffer) => {
-    console.log("Browser disconnected", {
+    const reasonStr = reason.length ? reason.toString() : "";
+    console.log("Web browser connection closed", {
       code,
-      reason: reason.toString(),
+      reason: reasonStr,
+      timestamp: new Date().toISOString(),
     });
     try {
-      if (assembly.readyState === WebSocket.OPEN || 
-          assembly.readyState === WebSocket.CONNECTING) {
-        assembly.close();
-      }
-    } catch (err) {
+      if (assemblySocket.readyState === WebSocket.OPEN 
+        || assemblySocket.readyState === WebSocket.CONNECTING) {
+          assemblySocket.close();
+        }
+    }
+    catch (err){
       console.error("Error closing AssemblyAI socket", err);
     }
   });
 
   browserSocket.on("error", (err: Error) => {
     console.error("Browser socket error", err);
-  });
-});
+  })
+}
